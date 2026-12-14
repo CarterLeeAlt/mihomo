@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -16,7 +17,9 @@ type SelectorOption struct {
 type Selector struct {
 	*GroupBase
 	disableUDP bool
+	selectedMu sync.RWMutex
 	selected   string
+	selectedCh chan struct{}
 	testUrl    string
 }
 
@@ -27,6 +30,23 @@ func (s *Selector) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 		c.AppendToChains(s)
 	}
 	return c, err
+}
+
+// ResolveTCPMember implements C.TCPMemberResolver
+func (s *Selector) ResolveTCPMember(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn) {
+	member, finish, _ := s.ResolveTCPMemberWithWatch(metadata)
+	return member, finish
+}
+
+// ResolveTCPMemberWithWatch implements C.TCPMemberWatcher
+func (s *Selector) ResolveTCPMemberWithWatch(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn, <-chan struct{}) {
+	member, invalidated := s.selectedProxyWithWatch(true)
+	return member, func(c C.Conn, err error) C.Conn {
+		if err == nil && c != nil {
+			c.AppendToChains(s)
+		}
+		return c
+	}, invalidated
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -83,7 +103,7 @@ func (s *Selector) Now() string {
 func (s *Selector) Set(name string) error {
 	for _, proxy := range s.GetProxies(false) {
 		if proxy.Name() == name {
-			s.selected = name
+			s.ForceSet(name)
 			return nil
 		}
 	}
@@ -92,7 +112,17 @@ func (s *Selector) Set(name string) error {
 }
 
 func (s *Selector) ForceSet(name string) {
-	s.selected = name
+	s.selectedMu.Lock()
+	if s.selected != name {
+		s.selected = name
+		if s.selectedCh != nil {
+			close(s.selectedCh)
+		}
+		s.selectedCh = make(chan struct{})
+	} else if s.selectedCh == nil {
+		s.selectedCh = make(chan struct{})
+	}
+	s.selectedMu.Unlock()
 }
 
 // Unwrap implements C.ProxyAdapter
@@ -101,14 +131,32 @@ func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (s *Selector) selectedProxy(touch bool) C.Proxy {
+	member, _ := s.selectedProxyWithWatch(touch)
+	return member
+}
+
+func (s *Selector) selectedProxyWithWatch(touch bool) (C.Proxy, <-chan struct{}) {
 	proxies := s.GetProxies(touch)
+	s.selectedMu.RLock()
+	selected := s.selected
+	ch := s.selectedCh
+	s.selectedMu.RUnlock()
+	if ch == nil {
+		s.selectedMu.Lock()
+		if s.selectedCh == nil {
+			s.selectedCh = make(chan struct{})
+		}
+		selected = s.selected
+		ch = s.selectedCh
+		s.selectedMu.Unlock()
+	}
 	for _, proxy := range proxies {
-		if proxy.Name() == s.selected {
-			return proxy
+		if proxy.Name() == selected {
+			return proxy, ch
 		}
 	}
 
-	return proxies[0]
+	return proxies[0], ch
 }
 
 func (s *Selector) Providers() []P.ProxyProvider {
@@ -120,7 +168,7 @@ func (s *Selector) Proxies() []C.Proxy {
 }
 
 func NewSelector(option GroupCommonOption, selectorOption SelectorOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Selector, error) {
-	return &Selector{
+	selector := &Selector{
 		GroupBase: NewGroupBase(GroupBaseOption{
 			Name:           option.Name,
 			Type:           C.Selector,
@@ -134,8 +182,9 @@ func NewSelector(option GroupCommonOption, selectorOption SelectorOption, emptyF
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		selected:   selectorOption.DefaultSelected,
 		disableUDP: option.DisableUDP,
 		testUrl:    option.URL,
-	}, nil
+	}
+	selector.ForceSet(selectorOption.DefaultSelected)
+	return selector, nil
 }

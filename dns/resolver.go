@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -45,9 +48,48 @@ type Resolver struct {
 	fallbackIPFilters     []C.IpMatcher
 	fallbackLazyQuery     bool
 	group                 singleflight.Group[*D.Msg]
+	cacheMu               sync.Mutex
+	cacheGeneration       uint64
 	cache                 dnsCache
 	policy                []dnsPolicy
-	defaultResolver       *Resolver
+	transports            *resolverTransports
+}
+
+type resolverTransports struct {
+	mu         sync.Mutex
+	clients    []dnsClient
+	active     bool
+	generation uint64
+}
+
+func (t *resolverTransports) reset() {
+	for _, client := range t.clients {
+		client.ResetConnection()
+	}
+	t.active = false
+}
+
+func (t *resolverTransports) prepare(network resolver.NetworkSnapshot) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := network.Context.Err(); err != nil {
+		return err
+	}
+	if t.active && t.generation != network.Generation {
+		t.reset()
+	}
+	if !t.active {
+		t.active = true
+		t.generation = network.Generation
+		contextutils.AfterFunc(network.Context, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.active && t.generation == network.Generation {
+				t.reset()
+			}
+		})
+	}
+	return network.Context.Err()
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -68,6 +110,9 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 
 	ip, open := <-ch
 	if !open {
+		if errors.Is(err, resolver.ErrNetworkOffline) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
 		return nil, resolver.ErrIPNotFound
 	}
 
@@ -97,11 +142,17 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 	select {
 	case ipv6s, open := <-ch:
 		if !open && err != nil {
+			if errors.Is(err, resolver.ErrNetworkOffline) || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
 			return nil, resolver.ErrIPNotFound
 		}
 		ips = append(ips, ipv6s...)
 	case <-waitIPv6.C:
 		// wait ipv6 result
+		if errors.Is(err, resolver.ErrNetworkOffline) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
 	}
 
 	return ips, nil
@@ -153,109 +204,136 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
-	continueFetch := false
-	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
-				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
-			}()
-		}
-	}()
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	network := resolver.CurrentNetwork()
 	q := m.Question[0]
 	domain := msgToDomain(m)
-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	var expireTime time.Time
+	var hit bool
+	if !network.IfCurrent(func() {
+		r.cacheMu.Lock()
+		defer r.cacheMu.Unlock()
+		if r.cacheGeneration != network.Generation {
+			// Retain last-known answers while offline. An online generation starts empty.
+			if network.State != resolver.NetworkStateOffline {
+				r.cache.Clear()
+			}
+			r.cacheGeneration = network.Generation
+		}
+		msg, expireTime, hit = getMsgFromCache(r.cache, q)
+	}) {
+		return nil, context.Canceled
+	}
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
-			continueFetch = true
+			if network.State != resolver.NetworkStateOffline {
+				go r.exchangeWithoutCache(network.Context, network, m.Copy())
+			}
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
 			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
 		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	if network.State == resolver.NetworkStateOffline {
+		return nil, resolver.ErrNetworkOffline
+	}
+	return r.exchangeWithoutCache(ctx, network, m.Copy())
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, network resolver.NetworkSnapshot, m *D.Msg) (*D.Msg, error) {
 	q := m.Question[0]
+	key := strconv.FormatUint(network.Generation, 10) + ":" + q.String()
 
-	retryNum := 0
-	retryMax := 3
-	fn := func() (result *D.Msg, err error) {
-		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
+	fn := func() (msg *D.Msg, err error) {
+		ctx, cancel := context.WithTimeout(network.Context, resolver.DefaultDNSTimeout)
 		defer cancel()
-		cache := false
-
-		defer func() {
-			if err != nil {
-				result = &D.Msg{}
-				result.Opcode = retryNum
-				retryNum++
-				return
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.transports != nil {
+			if err := r.transports.prepare(network); err != nil {
+				return nil, err
 			}
-
-			if cache {
-				putMsgToCache(r.cache, q, result)
-			}
-		}()
-
-		isIPReq := isIPRequest(q)
-		if isIPReq {
+		}
+		var cache bool
+		if isIPRequest(q) {
 			cache = true
-			return r.ipExchange(ctx, m)
+			msg, err = r.ipExchange(ctx, m.Copy())
+		} else {
+			clients := r.matchPolicy(m)
+			if len(clients) == 0 {
+				clients = r.main
+			}
+			msg, cache, err = batchExchange(ctx, clients, m.Copy())
 		}
-
-		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
-			return
+		if err == nil && cache {
+			if !network.IfCurrent(func() {
+				r.cacheMu.Lock()
+				defer r.cacheMu.Unlock()
+				putMsgToCache(r.cache, q, msg)
+			}) {
+				return nil, context.Canceled
+			}
 		}
-		result, cache, err = batchExchange(ctx, r.main, m)
 		return
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	ch := r.group.DoChan(key, fn)
+	shouldRetry := func(result singleflight.Result[*D.Msg]) bool {
+		return result.Err != nil && !result.Shared &&
+			!errors.Is(result.Err, resolver.ErrNetworkOffline) && !errors.Is(result.Err, context.Canceled) &&
+			ctx.Err() != context.Canceled && network.Context.Err() == nil
+	}
+	retry := func(result singleflight.Result[*D.Msg]) {
+		for attempt := 0; attempt < 3 && shouldRetry(result); attempt++ {
+			select {
+			case result = <-r.group.DoChan(key, fn):
+			case <-network.Context.Done():
+				return
+			}
+		}
+	}
 
 	var result singleflight.Result[*D.Msg]
-
 	select {
 	case result = <-ch:
-		break
+	case <-network.Context.Done():
+		return nil, network.Context.Err()
 	case <-ctx.Done():
 		select {
-		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
-			break
+		case result = <-ch:
 		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+			if ctx.Err() == context.Canceled {
+				return nil, ctx.Err()
+			}
+			go func() {
+				select {
+				case result := <-ch:
+					retry(result)
+				case <-network.Context.Done():
 				}
 			}()
 			return nil, ctx.Err()
 		}
 	}
 
-	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+	if err := network.Context.Err(); err != nil {
+		return nil, err
 	}
-
-	if err == nil {
-		msg = ret
-		if shared {
-			msg = msg.Copy()
-		}
+	if shouldRetry(result) {
+		go retry(result)
 	}
-
-	return
+	if result.Err == nil && result.Shared {
+		return result.Val.Copy(), nil
+	}
+	return result.Val, result.Err
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -392,21 +470,17 @@ func (r *Resolver) Invalid() bool {
 
 func (r *Resolver) ClearCache() {
 	if r != nil && r.cache != nil {
+		r.cacheMu.Lock()
+		defer r.cacheMu.Unlock()
 		r.cache.Clear()
 	}
 }
 
 func (r *Resolver) ResetConnection() {
-	if r != nil {
-		for _, c := range r.main {
-			c.ResetConnection()
-		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
-		}
+	if r != nil && r.transports != nil {
+		r.transports.mu.Lock()
+		defer r.transports.mu.Unlock()
+		r.transports.reset()
 	}
 }
 
@@ -511,15 +585,14 @@ func (rs Resolvers) ClearCache() {
 
 func (rs Resolvers) ResetConnection() {
 	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {
 	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+		ipv6:       true,
+		main:       []dnsClient{client},
+		cache:      Config{}.newCache(),
+		transports: &resolverTransports{clients: []dnsClient{unwrapClient(client)}},
 	}
 }
 
@@ -601,7 +674,6 @@ func NewResolver(config Config) (rs Resolvers) {
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 		policy:      makePolicy(config.Policy),
 	}
-	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
 	if len(config.ProxyServer) != 0 {
@@ -631,6 +703,28 @@ func NewResolver(config Config) (rs Resolvers) {
 		r.fallbackIPFilters = config.FallbackIPFilter
 		r.fallbackDomainFilters = config.FallbackDomainFilter
 		r.fallbackLazyQuery = config.FallbackLazyQuery
+	}
+	transports := &resolverTransports{}
+	seen := make(map[dnsClient]struct{})
+	register := func(client dnsClient) {
+		client = unwrapClient(client)
+		if _, exists := seen[client]; !exists {
+			seen[client] = struct{}{}
+			transports.clients = append(transports.clients, client)
+		}
+	}
+	for _, client := range defaultResolver.main {
+		register(client)
+	}
+	for _, entry := range nameServerCache {
+		register(entry.dnsClient)
+	}
+	// Bootstrap uses this set's connections but must be able to finish while
+	// a transport is being reset. Only the resolvers that enter the set own it.
+	for _, r := range []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver} {
+		if r != nil {
+			r.transports = transports
+		}
 	}
 
 	return

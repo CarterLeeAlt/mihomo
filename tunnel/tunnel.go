@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -568,47 +569,32 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}
 	}
 
-	var peekBytes []byte
-	var peekLen int
-
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
-	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
-		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
-		if err != nil {
-			return
-		}
-
-		if N.NeedHandshake(remoteConn) {
-			defer func() {
-				if err != nil {
-					_ = remoteConn.Close()
-					for _, chain := range remoteConn.Chains() {
-						if chain == "REJECT" {
-							err = nil
-							return
-						}
-					}
-					remoteConn = nil
-				}
-			}()
-			peekMutex.Lock()
-			defer peekMutex.Unlock()
-			peekBytes, _ = conn.Peek(conn.Buffered())
-			_, err = remoteConn.Write(peekBytes)
-			if err != nil {
-				return
-			}
-			if peekLen = len(peekBytes); peekLen > 0 {
-				_, _ = conn.Discard(peekLen)
-			}
-		}
-		return
-	}, func(err error) {
+	remoteConn, err := dialTCP(ctx, proxy, dialMetadata, func(err error) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
 	if err != nil {
 		return
+	}
+
+	var peekLen int
+	if N.NeedHandshake(remoteConn) {
+		peekMutex.Lock()
+		peekBytes, _ := conn.Peek(conn.Buffered())
+		peekLen, err = remoteConn.Write(peekBytes)
+		if err == nil && peekLen != len(peekBytes) {
+			err = io.ErrShortWrite
+		}
+		if err == nil && peekLen > 0 {
+			_, _ = conn.Discard(peekLen)
+		}
+		peekMutex.Unlock()
+		if err != nil {
+			_ = remoteConn.Close()
+			logMetadataErr(metadata, rule, proxy, err)
+			return
+		}
 	}
 	logMetadata(metadata, rule, remoteConn)
 

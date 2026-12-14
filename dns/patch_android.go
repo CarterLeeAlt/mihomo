@@ -3,35 +3,47 @@
 package dns
 
 import (
+	"sync/atomic"
+
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
-var systemResolver []dnsClient
+var systemResolver atomic.Pointer[[]dnsClient]
+
+// ApplyNetworkState updates the Android DNS servers and connectivity in one generation change.
+func ApplyNetworkState(state resolver.NetworkState, addr []string) {
+	clients := androidDNSClients(addr)
+	resolver.ApplyNetworkStateWithUpdate(state, func() { systemResolver.Store(&clients) })
+}
 
 func FlushCacheWithDefaultResolver() {
-	resolver.ClearCache()
 	resolver.ResetConnection()
 }
 
 func UpdateSystemDNS(addr []string) {
-	if len(addr) == 0 {
-		systemResolver = nil
-	}
+	clients := androidDNSClients(addr)
+	systemResolver.Store(&clients)
+}
 
+func androidDNSClients(addr []string) []dnsClient {
 	ns := make([]NameServer, 0, len(addr))
 	for _, d := range addr {
 		ns = append(ns, NameServer{Addr: d})
 	}
 
-	systemResolver = transform(ns, nil)
+	return transform(ns, nil)
 }
 
 func (c *systemClient) getDnsClients() ([]dnsClient, error) {
-	return systemResolver, nil
+	if clients := systemResolver.Load(); clients != nil {
+		return *clients, nil
+	}
+	return nil, nil
 }
 
 func (c *systemClient) ResetConnection() {
-	for _, r := range systemResolver {
+	clients, _ := c.getDnsClients()
+	for _, r := range clients {
 		r.ResetConnection()
 	}
 }

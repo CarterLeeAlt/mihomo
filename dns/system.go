@@ -30,6 +30,15 @@ type systemClient struct {
 }
 
 func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	network := resolver.CurrentNetwork()
+	if network.State == resolver.NetworkStateOffline {
+		return nil, resolver.ErrNetworkOffline
+	}
+	ctx, cancel := network.Bind(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dnsClients, err := c.getDnsClients()
 	if len(dnsClients) == 0 && len(c.defaultNS) > 0 {
 		dnsClients = c.defaultNS
@@ -66,9 +75,7 @@ func newSystemClient() *systemClient {
 }
 
 func init() {
-	r := NewResolver(Config{})
 	c := newSystemClient()
 	c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
-	r.main = []dnsClient{c}
-	resolver.SystemResolver = r
+	resolver.SystemResolver = NewResolverFromClient(c)
 }

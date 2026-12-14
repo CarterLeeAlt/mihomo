@@ -147,16 +147,19 @@ func transform(servers []NameServer, resolver resolver.Resolver) []dnsClient {
 // client, then re-wraps it according to params. Passing a raw client is fine (the
 // peel is a no-op), which lets a shared raw transport be re-wrapped per name server.
 func rewrapClient(c dnsClient, params map[string]string) dnsClient {
+	c = unwrapClient(c)
+	c = wrapClientWithEdns0Subnet(c, params)
+	return wrapClientWithDisableTypes(c, params)
+}
+
+func unwrapClient(c dnsClient) dnsClient {
 	for {
 		u, ok := c.(interface{ Unwrap() dnsClient })
 		if !ok {
-			break
+			return c
 		}
 		c = u.Unwrap()
 	}
-	c = wrapClientWithEdns0Subnet(c, params)
-	c = wrapClientWithDisableTypes(c, params)
-	return c
 }
 
 // isWrapperOnlyParam reports whether a param only affects the wrapper layer and not
@@ -413,25 +416,34 @@ func msgToLogString(msg *D.Msg) string {
 }
 
 func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg, cache bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if resolver.CurrentNetwork().State == resolver.NetworkStateOffline {
+		return nil, false, resolver.ErrNetworkOffline
+	}
+	for _, client := range clients {
+		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
+			msg, err = client.ExchangeContext(ctx, m.Copy())
+			return msg, false, err
+		}
+	}
 	cache = true
 	fast, ctx := picker.WithTimeout[*D.Msg](ctx, resolver.DefaultDNSTimeout)
 	defer fast.Close()
 	domain := msgToDomain(m)
 	_, qTypeStr := msgToQtype(m)
 	for _, client := range clients {
-		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
-			msg, err = client.ExchangeContext(ctx, m)
-			return msg, false, err
-		}
 		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
 		fast.Go(func() (*D.Msg, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			log.Debugln("[DNS] resolve %s %s from %s", domain, qTypeStr, client.Address())
 			m, err := client.ExchangeContext(ctx, m)
 			if err != nil {
 				return nil, err
-			} else if cache && (m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused) {
-				// currently, cache indicates whether this msg was from a RCode client,
-				// so we would ignore RCode errors from RCode clients.
+			} else if m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused {
 				return nil, errors.New("server failure: " + D.RcodeToString[m.Rcode])
 			}
 			log.Debugln("[DNS] %s --> %s from %s", domain, msgToLogString(m), client.Address())

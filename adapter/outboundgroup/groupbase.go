@@ -10,7 +10,10 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/callback"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -267,7 +270,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
-	if errors.Is(err, C.ErrNotSupport) {
+	if errors.Is(err, C.ErrNotSupport) || errors.Is(err, context.Canceled) || errors.Is(err, resolver.ErrNetworkOffline) {
 		return
 	}
 
@@ -324,4 +327,24 @@ func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
 		gb.failedTimes = 0
 	}
+}
+
+func (gb *GroupBase) wrapTCPDialResult(group C.ProxyAdapter, memberType C.AdapterType, c C.Conn, err error) C.Conn {
+	if err == nil && c != nil {
+		c.AppendToChains(group)
+	} else if err != nil {
+		gb.onDialFailed(memberType, err, gb.healthCheck)
+	}
+
+	if N.NeedHandshake(c) {
+		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+			if err == nil {
+				gb.onDialSuccess()
+			} else {
+				gb.onDialFailed(memberType, err, gb.healthCheck)
+			}
+		})
+	}
+
+	return c
 }

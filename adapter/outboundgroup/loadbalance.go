@@ -9,9 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
 	"github.com/metacubex/mihomo/common/lru"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -122,24 +120,15 @@ func jumpHash(key uint64, buckets int32) int32 {
 func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := lb.Unwrap(metadata, true)
 	c, err = proxy.DialContext(ctx, metadata)
+	return lb.wrapTCPDialResult(lb, proxy.Type(), c, err), err
+}
 
-	if err == nil {
-		c.AppendToChains(lb)
-	} else {
-		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+// ResolveTCPMember implements C.TCPMemberResolver
+func (lb *LoadBalance) ResolveTCPMember(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn) {
+	member := lb.Unwrap(metadata, true)
+	return member, func(c C.Conn, err error) C.Conn {
+		return lb.wrapTCPDialResult(lb, member.Type(), c, err)
 	}
-
-	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err == nil {
-				lb.onDialSuccess()
-			} else {
-				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
-			}
-		})
-	}
-
-	return
 }
 
 // ListenPacketContext implements C.ProxyAdapter

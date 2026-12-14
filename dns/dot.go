@@ -3,14 +3,15 @@ package dns
 import (
 	"context"
 	"fmt"
-	"github.com/metacubex/mihomo/component/resolver"
 	"net"
 	"runtime"
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/deque"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/tls"
@@ -28,6 +29,7 @@ type dnsOverTLS struct {
 	disableReuse   bool
 
 	access      sync.Mutex
+	generation  uint64
 	connections deque.Deque[net.Conn] // LIFO
 }
 
@@ -59,9 +61,11 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 
 			var conn net.Conn
 			isOldConn := true
+			var generation uint64
 
 			if !t.disableReuse {
 				t.access.Lock()
+				generation = t.generation
 				if t.connections.Len() > 0 {
 					conn = t.connections.PopBack()
 				}
@@ -85,7 +89,13 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 				UDPSize: dClient.UDPSize,
 			}
 
+			stop := contextutils.AfterFunc(ctx, func() { _ = dConn.Close() })
 			msg, _, err = dClient.ExchangeWithConn(m, dConn)
+			if !stop() || ctx.Err() != nil {
+				_ = conn.Close()
+				err = ctx.Err()
+				return
+			}
 			if err != nil {
 				_ = conn.Close()
 				conn = nil
@@ -97,6 +107,11 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 
 			if !t.disableReuse {
 				t.access.Lock()
+				if generation != t.generation {
+					t.access.Unlock()
+					_ = conn.Close()
+					return
+				}
 				if t.connections.Len() >= maxOldDotConns {
 					oldConn := t.connections.PopFront()
 					go oldConn.Close() // close in a new goroutine, not blocking the current task
@@ -146,13 +161,12 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (t *dnsOverTLS) ResetConnection() {
-	if !t.disableReuse {
-		t.access.Lock()
-		for t.connections.Len() > 0 {
-			oldConn := t.connections.PopFront()
-			go oldConn.Close() // close in a new goroutine, not blocking the current task
-		}
-		t.access.Unlock()
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.generation++
+	for t.connections.Len() > 0 {
+		oldConn := t.connections.PopFront()
+		go oldConn.Close() // close in a new goroutine, not blocking the current task
 	}
 }
 

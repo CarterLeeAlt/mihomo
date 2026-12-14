@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -38,9 +40,31 @@ type Proxy struct {
 	extra   xsync.Map[string, *internalProxyState]
 }
 
+var _ C.URLProber = (*Proxy)(nil)
+
 // Adapter implements C.Proxy
 func (p *Proxy) Adapter() C.ProxyAdapter {
 	return p.ProxyAdapter
+}
+
+// ResolveTCPMember implements C.TCPMemberResolver when the wrapped adapter is a proxy group.
+func (p *Proxy) ResolveTCPMember(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn) {
+	if resolverGroup, ok := p.ProxyAdapter.(C.TCPMemberResolver); ok {
+		return resolverGroup.ResolveTCPMember(metadata)
+	}
+	return nil, nil
+}
+
+// ResolveTCPMemberWithWatch implements C.TCPMemberWatcher when the wrapped adapter is a selector.
+func (p *Proxy) ResolveTCPMemberWithWatch(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn, <-chan struct{}) {
+	if watcher, ok := p.ProxyAdapter.(C.TCPMemberWatcher); ok {
+		return watcher.ResolveTCPMemberWithWatch(metadata)
+	}
+	if resolverGroup, ok := p.ProxyAdapter.(C.TCPMemberResolver); ok {
+		member, finish := resolverGroup.ResolveTCPMember(metadata)
+		return member, finish, nil
+	}
+	return nil, nil, nil
 }
 
 // AliveForTestUrl implements C.Proxy
@@ -163,14 +187,27 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 
 // URLTest get the delay for the specified URL
 // implements C.Proxy
-func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	var satisfied bool
-
-	defer func() {
+func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
+	network := resolver.CurrentNetwork()
+	if network.State == resolver.NetworkStateOffline {
+		return 0, resolver.ErrNetworkOffline
+	}
+	ctx, cancel := network.Bind(ctx)
+	defer cancel()
+	delay, status, err := p.probeURL(ctx, url, false)
+	if errors.Is(err, context.Canceled) || errors.Is(err, resolver.ErrNetworkOffline) {
+		return 0, err
+	}
+	var canceled bool
+	if !network.IfCurrent(func() {
+		if ctx.Err() == context.Canceled {
+			canceled = true
+			return
+		}
 		alive := err == nil
 		record := C.DelayHistory{Time: time.Now()}
 		if alive {
-			record.Delay = t
+			record.Delay = delay
 		}
 
 		p.alive.Store(alive)
@@ -186,7 +223,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			}
 		})
 
-		if !satisfied {
+		if expectedStatus != nil && !expectedStatus.Check(status) {
 			record.Delay = 0
 			alive = false
 		}
@@ -197,8 +234,34 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			state.history.Pop()
 		}
 
-	}()
+	}) || canceled {
+		return 0, errors.Join(context.Canceled, err)
+	}
+	return delay, err
+}
 
+// ProbeURL checks the response and returns the measured delay without recording health.
+func (p *Proxy) ProbeURL(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
+	delay, status, err := p.probeURL(ctx, url, true)
+	if err != nil {
+		return 0, err
+	}
+	if expectedStatus != nil && !expectedStatus.Check(status) {
+		return 0, fmt.Errorf("unexpected HTTP status %d from %s", status, url)
+	}
+	return delay, nil
+}
+
+func (p *Proxy) probeURL(ctx context.Context, url string, unwrapGroups bool) (delay, status uint16, err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	defer func() {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			delay = 0
+			err = errors.Join(ctxErr, err)
+		}
+	}()
 	unifiedDelay := UnifiedDelay.Load()
 
 	addr, err := urlToMetadata(url)
@@ -206,8 +269,22 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		return
 	}
 
+	var target C.Proxy = p
+	if unwrapGroups {
+		const maxGroupDepth = 16
+		for depth := 0; ; depth++ {
+			member := target.Unwrap(&addr, false)
+			if member == nil {
+				break
+			}
+			if depth == maxGroupDepth {
+				return 0, 0, fmt.Errorf("proxy group chain exceeds %d hops: %w", maxGroupDepth, C.ErrNotSupport)
+			}
+			target = member
+		}
+	}
 	start := time.Now()
-	instance, err := p.DialContext(ctx, &addr)
+	instance, err := target.DialContext(ctx, &addr)
 	if err != nil {
 		return
 	}
@@ -273,12 +350,15 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		}
 	}
 
-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-	t = uint16(time.Since(start) / time.Millisecond)
-	if t == 0 {
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	status = uint16(resp.StatusCode)
+	delay = uint16(time.Since(start) / time.Millisecond)
+	if delay == 0 {
 		// a zero delay means a failed test to callers, so report a test
 		// that completed in under a millisecond as 1 ms
-		t = 1
+		delay = 1
 	}
 	return
 }

@@ -173,6 +173,25 @@ type Proxy interface {
 	URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error)
 }
 
+// URLProber measures delay without updating proxy health or delay history.
+type URLProber interface {
+	ProbeURL(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error)
+}
+
+// TCPMemberResolver pins one member hop of a proxy group for a single TCP dial
+// so callers can hedge or retry outer handshakes against the same chosen node
+// without altering group selection or losing chains and health feedback.
+type TCPMemberResolver interface {
+	ResolveTCPMember(metadata *Metadata) (member Proxy, finish func(Conn, error) Conn)
+}
+
+// TCPMemberWatcher pins one member hop of a manual selector and returns a
+// channel closed as soon as the selection changes, so in-flight dials are
+// cancelled immediately and cannot be accepted even after switching back.
+type TCPMemberWatcher interface {
+	ResolveTCPMemberWithWatch(metadata *Metadata) (member Proxy, finish func(Conn, error) Conn, invalidated <-chan struct{})
+}
+
 // AdapterType is enum of adapter type
 type AdapterType int
 

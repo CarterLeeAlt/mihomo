@@ -6,8 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -57,23 +55,15 @@ func (u *URLTest) ForceSet(name string) {
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := u.fast(true)
 	c, err = proxy.DialContext(ctx, metadata)
-	if err == nil {
-		c.AppendToChains(u)
-	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
-	}
+	return u.wrapTCPDialResult(u, proxy.Type(), c, err), err
+}
 
-	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err == nil {
-				u.onDialSuccess()
-			} else {
-				u.onDialFailed(proxy.Type(), err, u.healthCheck)
-			}
-		})
+// ResolveTCPMember implements C.TCPMemberResolver
+func (u *URLTest) ResolveTCPMember(metadata *C.Metadata) (C.Proxy, func(C.Conn, error) C.Conn) {
+	member := u.fast(true)
+	return member, func(c C.Conn, err error) C.Conn {
+		return u.wrapTCPDialResult(u, member.Type(), c, err)
 	}
-
-	return c, err
 }
 
 // ListenPacketContext implements C.ProxyAdapter

@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/gun"
 	"github.com/metacubex/mihomo/transport/jls"
 	"github.com/metacubex/mihomo/transport/restls"
@@ -348,40 +349,46 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
-// DialContext implements C.ProxyAdapter
-func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+func (v *Vless) dialStream(ctx context.Context, metadata *C.Metadata) (_ net.Conn, err error) {
+	dialStart := time.Now()
 	c, err := v.dialContext(ctx)
+	dialElapsed := time.Since(dialStart)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
+		safeConnClose(c, err)
+		return nil, fmt.Errorf("%s TCP/transport dial error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
 	}(c)
 
+	handshakeStart := time.Now()
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
+		return nil, fmt.Errorf("%s stream handshake error: %w", v.addr, err)
 	}
-	return NewConn(c, v), err
+	log.Debugln("[VLESS] %s --> %s: TCP/transport dial=%dms, stream handshake=%dms",
+		v.Name(), metadata.RemoteAddress(), dialElapsed.Milliseconds(), time.Since(handshakeStart).Milliseconds())
+	return c, nil
+}
+
+// DialContext implements C.ProxyAdapter
+func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	c, err := v.dialStream(ctx, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return NewConn(c, v), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
-func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
-	if err = v.ResolveUDP(ctx, metadata); err != nil {
+func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	if err := v.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
 
-	c, err := v.dialContext(ctx)
+	c, err := v.dialStream(ctx, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
-	}
-	defer func(c net.Conn) {
-		safeConnClose(c, err)
-	}(c)
-
-	c, err = v.StreamConnContext(ctx, c, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
+		return nil, err
 	}
 
 	if v.option.XUDP {

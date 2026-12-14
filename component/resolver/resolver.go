@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/trie"
 
@@ -39,10 +42,124 @@ var (
 )
 
 var (
-	ErrIPNotFound   = errors.New("couldn't find ip")
-	ErrIPVersion    = errors.New("ip version error")
-	ErrIPv6Disabled = errors.New("ipv6 disabled")
+	ErrIPNotFound     = errors.New("couldn't find ip")
+	ErrIPVersion      = errors.New("ip version error")
+	ErrIPv6Disabled   = errors.New("ipv6 disabled")
+	ErrNetworkOffline = errors.New("network offline")
 )
+
+type NetworkState uint8
+
+const (
+	NetworkStateUnknown NetworkState = iota
+	NetworkStateAvailable
+	NetworkStateOffline
+)
+
+// NetworkSnapshot identifies a network and carries the lifetime of its work.
+type NetworkSnapshot struct {
+	State      NetworkState
+	Generation uint64
+	Context    context.Context
+	cancel     context.CancelFunc
+}
+
+var (
+	networkUpdateMu sync.Mutex
+	networkMu       sync.RWMutex
+	networkCurrent  = initialNetwork()
+	networkHooksMu  sync.Mutex
+	networkHookID   uint64
+	networkHooks    = make(map[uint64]func(uint64))
+)
+
+func initialNetwork() *atomic.Pointer[NetworkSnapshot] {
+	current := new(atomic.Pointer[NetworkSnapshot])
+	ctx, cancel := context.WithCancel(context.Background())
+	current.Store(&NetworkSnapshot{Context: ctx, cancel: cancel})
+	return current
+}
+
+func CurrentNetwork() NetworkSnapshot { return *networkCurrent.Load() }
+
+func NetworkGeneration() uint64 { return networkCurrent.Load().Generation }
+
+// Bind cancels work when either its caller or its network generation ends.
+func (n NetworkSnapshot) Bind(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := contextutils.AfterFunc(n.Context, cancel)
+	if n.Context.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// IfCurrent commits a short update before the next network transition.
+func (n NetworkSnapshot) IfCurrent(commit func()) bool {
+	networkMu.RLock()
+	defer networkMu.RUnlock()
+	if n.Generation != NetworkGeneration() {
+		return false
+	}
+	commit()
+	return true
+}
+
+// OnNetworkGenerationChange registers a synchronous callback and returns its unregister function.
+// Callbacks run in generation order and must not apply another network update.
+func OnNetworkGenerationChange(callback func(uint64)) func() {
+	networkHooksMu.Lock()
+	networkHookID++
+	id := networkHookID
+	networkHooks[id] = callback
+	networkHooksMu.Unlock()
+	return func() {
+		networkHooksMu.Lock()
+		delete(networkHooks, id)
+		networkHooksMu.Unlock()
+	}
+}
+
+// ApplyNetworkState starts a new generation even if connectivity has not changed:
+// switching between two available networks also invalidates existing connections.
+func ApplyNetworkState(state NetworkState) {
+	ApplyNetworkStateWithUpdate(state, nil)
+}
+
+// ApplyNetworkStateWithUpdate installs platform DNS settings before publishing the new generation.
+func ApplyNetworkStateWithUpdate(state NetworkState, update func()) {
+	networkUpdateMu.Lock()
+	defer networkUpdateMu.Unlock()
+	advanceNetwork(state, update)
+}
+
+func advanceNetwork(state NetworkState, update func()) {
+	old := networkCurrent.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	next := &NetworkSnapshot{State: state, Generation: old.Generation + 1, Context: ctx, cancel: cancel}
+	func() {
+		networkMu.Lock()
+		defer networkMu.Unlock()
+		old.cancel()
+		if update != nil {
+			update()
+		}
+		networkCurrent.Store(next)
+	}()
+
+	networkHooksMu.Lock()
+	hooks := make([]func(uint64), 0, len(networkHooks))
+	for _, callback := range networkHooks {
+		hooks = append(hooks, callback)
+	}
+	networkHooksMu.Unlock()
+	for _, callback := range hooks {
+		callback(next.Generation)
+	}
+}
 
 type Resolver interface {
 	LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error)
@@ -238,10 +355,9 @@ func ClearCache() {
 }
 
 func ResetConnection() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ResetConnection()
-	}
-	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
+	networkUpdateMu.Lock()
+	defer networkUpdateMu.Unlock()
+	advanceNetwork(CurrentNetwork().State, nil)
 }
 
 func SortationAddr(ips []netip.Addr) (ipv4s, ipv6s []netip.Addr) {
